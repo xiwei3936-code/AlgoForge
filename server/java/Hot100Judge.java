@@ -80,6 +80,51 @@ public class Hot100Judge {
     /** 计时只算学生代码，但线程里还有转换输入的时间：多等这么久再判「没跑完」 */
     static final long PERF_SLACK_MS = 1000;
 
+    /* ---------------- 调试模式（server/java/Hot100Debugger.java 在外面一行一行地录） ----------------
+       平时是 false，下面这些都不起作用。打开时：
+         · 学生 print 的东西不直接写到标准输出，而是另存一份，并随时记着「到现在一共输出了多少个字符」
+           （DBG_OUTLEN，按 UTF-16 计数，和浏览器里 JS 字符串的长度一致）—— 录制器每一步都读它，
+           界面才能「走到哪一步就显示到哪一步的输出」；
+         · 每次调用学生代码之前调 dbgEnter()、之后调 dbgExit()：录制器在这两个空方法上下了断点，
+           只录这两者之间发生的事，判题外壳自己转换输入、比较答案的过程不录；
+         · 最后把另存的输出整个打出来，前面加 DBG_OUTMARK，录制器把它拿走放进记录里。 */
+    static final boolean DEBUG = Boolean.parseBoolean("__DEBUG__");
+    static final String DBG_OUTMARK = "__DBG_OUTMARK__";
+    static volatile int DBG_OUTLEN = 0;
+    static java.io.ByteArrayOutputStream DBG_BUF = null;
+    static java.io.PrintStream DBG_REAL = null;
+    static final int DBG_OUT_CAP = 1 << 20;
+
+    static void dbgEnter() { }
+    static void dbgExit() { }
+
+    /** 学生的输出：存起来，同时数字符（UTF-8 的续字节不算；四字节的字在 UTF-16 里占两个） */
+    static final class DbgOut extends java.io.OutputStream {
+        public void write(int b) {
+            // Windows 上 println 写的是 \r\n：只留 \n（普通运行时服务端也是把 \r\n 换成 \n 再给界面的）
+            if ((b & 0xFF) == 0x0D) return;
+            if (DBG_BUF.size() >= DBG_OUT_CAP) return;
+            DBG_BUF.write(b);
+            if ((b & 0xC0) != 0x80) DBG_OUTLEN++;
+            if ((b & 0xF8) == 0xF0) DBG_OUTLEN++;
+        }
+        public void write(byte[] a, int off, int len) {
+            for (int k = 0; k < len; k++) write(a[off + k]);
+        }
+    }
+
+    /** 判题结果写到真正的标准输出（调试模式下 System.out 已经换成了另存学生输出的那个） */
+    static java.io.PrintStream resultOut() {
+        return DBG_REAL != null ? DBG_REAL : System.out;
+    }
+
+    static void dbgDumpOut() {
+        if (!DEBUG || DBG_REAL == null) return;
+        System.out.flush();
+        DBG_REAL.print(NL + DBG_OUTMARK + Json.write(new String(DBG_BUF.toByteArray(), StandardCharsets.UTF_8)) + NL);
+        DBG_REAL.flush();
+    }
+
     static long longOr(String s, long fallback) {
         try { return Long.parseLong(s); } catch (NumberFormatException e) { return fallback; }
     }
@@ -95,17 +140,25 @@ public class Hot100Judge {
     }
 
     public static void main(String[] argv) {
+        if (DEBUG) {
+            DBG_REAL = System.out;
+            DBG_BUF = new java.io.ByteArrayOutputStream();
+            System.setOut(new java.io.PrintStream(new DbgOut(), true, StandardCharsets.UTF_8));
+        }
         try {
             run();
         } catch (Fatal f) {
             System.err.println(f.getMessage());
+            dbgDumpOut();
             System.out.flush();
             System.exit(3);
         } catch (Throwable t) {
             System.err.println("判题程序内部错误：" + t);
+            dbgDumpOut();
             System.out.flush();
             System.exit(4);
         }
+        dbgDumpOut();
         System.out.flush();
     }
 
@@ -143,7 +196,9 @@ public class Hot100Judge {
             Object[] args = coerceArgs(method, rawArgs);
             Object inst = ctor == null ? null : ctor.newInstance();   // 每条用例都用一个全新的 Solution，与 Python 侧一致
             long t0 = System.nanoTime();      // 计时只包住学生的代码：转换输入、比答案的时间不算
-            Object ret = method.invoke(inst, args);
+            Object ret;
+            if (DEBUG) dbgEnter();
+            try { ret = method.invoke(inst, args); } finally { if (DEBUG) dbgExit(); }
             double ms = (System.nanoTime() - t0) / 1e6;
             // in-place 题：答案是"调用之后第一个参数变成了什么"
             Object resultObj = INPLACE ? (args.length > 0 ? args[0] : null) : ret;
@@ -180,8 +235,8 @@ public class Hot100Judge {
     }
 
     static void emit(Map<String, Object> out) {
-        System.out.print(NL + MARK + Json.write(out) + NL);
-        System.out.flush();
+        resultOut().print(NL + MARK + Json.write(out) + NL);
+        resultOut().flush();
     }
 
     /** 依次判每条用例；开了效率测试的话，最后一条是它 —— 前面全部通过才跑，见 runPerf */
@@ -315,9 +370,13 @@ public class Hot100Judge {
             Object[] raw = new Object[n];
             List<Object> early = new ArrayList<Object>(java.util.Collections.nCopies(n, null));
             long t0 = System.nanoTime();
-            Object obj = ctor.newInstance(ctorArgv);
+            Object obj;
+            if (DEBUG) dbgEnter();
+            try { obj = ctor.newInstance(ctorArgv); } finally { if (DEBUG) dbgExit(); }
             for (int k = 1; k < n; k++) {
-                Object r = calls[k].invoke(obj, argv[k]);
+                Object r;
+                if (DEBUG) dbgEnter();
+                try { r = calls[k].invoke(obj, argv[k]); } finally { if (DEBUG) dbgExit(); }
                 // 返回的是数字 / 布尔 / 字符串：调完再转成 JSON（不算时间）。
                 // 返回的是对象（比如列表）就当场转：后面的调用可能还会改它，等到最后再转就不是当时的样子了
                 if (!asNull[k] && r != null && !isScalar(r)) early.set(k, toJsonTyped(r, calls[k].getReturnType()));

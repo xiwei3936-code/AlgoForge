@@ -1,2 +1,2 @@
 JAVA_VERSION="21.0.12.1"
-MODULES="java.base java.compiler java.logging jdk.charsets jdk.internal.opt jdk.zipfs jdk.compiler jdk.random jdk.unsupported"
+MODULES="java.base java.compiler java.logging jdk.internal.jvmstat jdk.attach jdk.charsets jdk.internal.opt jdk.zipfs jdk.compiler jdk.jdwp.agent jdk.jdi jdk.random jdk.unsupported"

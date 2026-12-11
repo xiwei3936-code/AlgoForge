@@ -421,6 +421,9 @@ export function buildJudgeFiles(code, info, spec) {
   judge = put(judge, '"__PERF__"', JSON.stringify(spec.perf ? 'true' : 'false'));
   judge = put(judge, '"__PERF_CAP__"', JSON.stringify(String(PERF_LIMITS.java.fail)));
   judge = put(judge, '"__CASES__"', chunkBase64(b64));
+  // 调试模式（只在 /api/java/debug 里打开，见 Hot100Judge 的 DEBUG 和 server/java/Hot100Debugger.java）
+  judge = put(judge, '"__DEBUG__"', JSON.stringify(spec.debug ? 'true' : 'false'));
+  judge = put(judge, '"__DBG_OUTMARK__"', JSON.stringify(spec.debug ? spec.debug.outMarker : ''));
 
   const files = [
     { name: userFile, content: withAutoImports(code, info) },

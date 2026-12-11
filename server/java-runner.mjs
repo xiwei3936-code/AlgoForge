@@ -18,8 +18,10 @@
 import { spawn, execFile } from 'node:child_process';
 import { buildJudgeFiles, withAutoImports, stripAutoImports, splitLeetCodeCallDiag, explainLeetCodeCall } from './java-harness.mjs';
 import { PERF } from '../shared/caseGen.js';
-import { mkdirSync, writeFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 
 /* 编译 / 运行的临时目录：**每个进程一个**（目录名带进程号）。
@@ -314,7 +316,7 @@ export function analyzeSource(src) {
 
 /* ---------------- 进程执行 ---------------- */
 
-function runProc(cmd, args, timeoutMs) {
+function runProc(cmd, args, timeoutMs, maxBytes = MAX_OUTPUT_BYTES) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -351,9 +353,9 @@ function runProc(cmd, args, timeoutMs) {
     const timer = setTimeout(() => { timedOut = true; hardKill(); }, Math.max(200, timeoutMs));
 
     child.stdout.on('data', (d) => {
-      if (outBytes >= MAX_OUTPUT_BYTES) return;
+      if (outBytes >= maxBytes) return;
       outBytes += d.length; outChunks.push(d);
-      if (outBytes >= MAX_OUTPUT_BYTES) { truncated = true; hardKill(); }
+      if (outBytes >= maxBytes) { truncated = true; hardKill(); }
     });
     child.stderr.on('data', (d) => {
       if (errBytes >= MAX_OUTPUT_BYTES) return;
@@ -444,7 +446,45 @@ export function validateJudge(j) {
   };
 }
 
-export async function handleRun(code, judge) {
+/* ---------------- 调试（录制 + 回放，录制器是 server/java/Hot100Debugger.java） ----------------
+ * 录制器自己是一个 Java 程序，用 JDK 的调试模块（jdk.jdi）把判题外壳一行一行地跑。
+ * 它和学生代码分开编译、放在单独的目录里：每次运行都会清空 WORK_DIR，它不用跟着每次重编；
+ * 也不会和学生的类重名。第一次调试时编一次（约 1 秒），之后同一个进程里一直复用。 */
+export const DEBUG_MAX_STEPS = 20000;
+/* 录制本身最多这么久（死循环靠它截住）。实测开发机上每秒一千五百步左右，8 秒能录一万多步，
+   足够看出卡在哪；再长的话死循环时要干等十几秒（试过 12 秒，体感太久）。 */
+export const DEBUG_MAX_MS = 8000;
+const DEBUG_BUDGET_MS = 30000;               // 编译 + 起两个 JVM + 录制 + 收尾
+const DEBUG_MAX_OUTPUT = 32 * 1024 * 1024;   // 两万步的记录有好几 MB，普通运行那 1MB 的上限装不下
+const DBG_TOOL_DIR = WORK_DIR + '-dbg';
+process.once('exit', () => { try { rmSync(DBG_TOOL_DIR, { recursive: true, force: true }); } catch { /* 清不掉就算了 */ } });
+const DEBUGGER_SRC = fileURLToPath(new URL('./java/Hot100Debugger.java', import.meta.url));
+let debuggerReady = null;                    // 编好了的那个 javac 的路径 + 源码的修改时间
+
+/** 返回 null 表示录制器可用；否则是给人看的原因 */
+async function ensureDebugger(jh, deadline) {
+  const stamp = `${jh.javac}|${statSync(DEBUGGER_SRC).mtimeMs}`;
+  if (debuggerReady === stamp && existsSync(join(DBG_TOOL_DIR, 'Hot100Debugger.class'))) return null;
+  try { rmSync(DBG_TOOL_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+  mkdirSync(DBG_TOOL_DIR, { recursive: true });
+  mkdirSync(WORK_DIR, { recursive: true });   // runProc 的 cwd：不存在时 spawn 报的是 ENOENT，像是没装 javac
+  const c = await runProc(jh.javac, ['-encoding', 'UTF-8', '-d', DBG_TOOL_DIR, DEBUGGER_SRC], deadline - Date.now());
+  if (c.timedOut) return '准备调试器时超时了，再点一次试试。';
+  if (c.code !== 0) {
+    const diag = decodeDiagnostic(Buffer.concat([c.stderr, c.stdout]));
+    if (/com\.sun\.jdi/.test(diag)) {
+      return jh.bundled
+        ? '这个版本自带的 Java 里没有调试模块（jdk.jdi），没法调试 Java。更新到新版的 AlgoForge 就有了。'
+        : '你电脑上这个 Java 里没有调试模块（jdk.jdi），没法调试 Java。装一个完整的 JDK（17 以上）就行。';
+    }
+    return '调试器没能编译：\n' + diag;
+  }
+  debuggerReady = stamp;
+  return null;
+}
+
+/** dbg = { traceMarker, outMarker, maxSteps, maxMs }：调试这一组用例，而不是判题 */
+export async function handleRun(code, judge, dbg = null) {
   const jdk = await detectJdk();
   if (!jdk.available) return { ok: false, phase: 'jdk', message: jdk.error };
   const jh = resolveJavaHome();          // 包内运行时优先，见 resolveJavaHome 的说明
@@ -453,7 +493,16 @@ export async function handleRun(code, judge) {
   let files;
   let runClass;
   let leetcode = null;                   // 判题时「按力扣的方式调用一次」的那个文件，见 java-harness 的 buildLeetCodeCall
-  const budget = judge ? JUDGE_BUDGET_MS : TOTAL_BUDGET_MS;
+  const budget = dbg ? DEBUG_BUDGET_MS : judge ? JUDGE_BUDGET_MS : TOTAL_BUDGET_MS;
+  const dbgDeadline = Date.now() + budget;
+
+  if (dbg) {
+    if (!judge) return { ok: false, phase: 'compile', stderr: '调试需要一组用例。' };
+    const why = await ensureDebugger(jh, dbgDeadline);
+    if (why) return { ok: false, phase: 'nodebug', message: why };
+    /* 调试时不做「签名和力扣对得上」那道检查（签名不一样照样可以一行一行地看），也不跑效率测试 */
+    judge = { ...judge, signature: null, perf: null, debug: { outMarker: dbg.outMarker } };
+  }
 
   if (judge) {
     const built = buildJudgeFiles(code, info, judge);
@@ -489,9 +538,10 @@ export async function handleRun(code, judge) {
     return p;
   });
 
-  const deadline = Date.now() + budget;             // 编译+运行共享一份预算
+  const deadline = dbg ? dbgDeadline : Date.now() + budget;   // 编译+运行共享一份预算
 
-  const c = await runProc(jh.javac, ['-encoding', 'UTF-8', '-d', OUT_DIR, ...paths], deadline - Date.now());
+  // 调试要 -g：没有局部变量表，调试器读不出变量名
+  const c = await runProc(jh.javac, ['-encoding', 'UTF-8', ...(dbg ? ['-g'] : []), '-d', OUT_DIR, ...paths], deadline - Date.now());
   if (c.timedOut) return { ok: false, phase: 'compile', timedOut: true };
   if (c.code !== 0) {
     const raw = decodeDiagnostic(Buffer.concat([c.stderr, c.stdout]));
@@ -513,6 +563,30 @@ export async function handleRun(code, judge) {
 
   const left = deadline - Date.now();
   if (left <= 200) return { ok: false, phase: 'run', timedOut: true, mainClass: runClass };
+
+  if (dbg) {
+    const r = await runProc(jh.java, [
+      '-Dstdout.encoding=UTF-8', '-Dstderr.encoding=UTF-8', '-Dsun.stdout.encoding=UTF-8', '-Dsun.stderr.encoding=UTF-8',
+      '-cp', DBG_TOOL_DIR, 'Hot100Debugger',
+      OUT_DIR, files[0].name, paths[0], dbg.traceMarker, dbg.outMarker,
+      String(dbg.maxSteps || DEBUG_MAX_STEPS), String(dbg.maxMs || DEBUG_MAX_MS),
+    ], left, DEBUG_MAX_OUTPUT);
+    const stderr = decodeUtf8(r.stderr).split('\r\n').join('\n');
+    // 被调的 JVM 起不来，最常见的原因是这个 Java 里没有 jdk.jdwp.agent（裁剪过的运行时）
+    if (r.code === 5 && /NOJDWP/.test(stderr)) {
+      return { ok: false, phase: 'nodebug', message: /jdwp/i.test(stderr.replace('NOJDWP', ''))
+        ? '这个 Java 里没有调试用的组件（jdk.jdwp.agent），没法调试 Java。' + (jh.bundled ? '更新到新版的 AlgoForge 就有了。' : '装一个完整的 JDK（17 以上）就行。')
+        : '被调试的 Java 程序没能启动：\n' + stderr.replace(/NOJDWP\s*/, '') };
+    }
+    return {
+      ok: !r.timedOut && !r.truncated && r.code === 0,
+      phase: 'run', judged: true, debug: true,
+      timedOut: r.timedOut, truncated: r.truncated,
+      stdout: decodeUtf8(r.stdout).split('\r\n').join('\n'),
+      stderr: stderr.split('\n').filter((l) => !l.startsWith('[调试录制]')).join('\n'),
+      mainClass: runClass,
+    };
+  }
 
   const r = await runProc(jh.java, [
     // 新旧两套属性名都传：stdout.encoding 是 JDK 19+ 的名字，sun.stdout.encoding 是 18 及更早的。
@@ -593,6 +667,7 @@ export function crossSiteRejected(req, res) {
 
 export default function javaRunnerPlugin() {
   const attach = (server) => {
+    attachDebug(server);
     server.middlewares.use('/api/java/status', (req, res, next) => {
       if (req.url.split('?')[0] !== '/') return next();
       if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { ok: false, message: '只接受 GET' });
@@ -626,6 +701,40 @@ export default function javaRunnerPlugin() {
       busy = true;
       try {
         return json(res, 200, await handleRun(payload.code, jv ? jv.ok : null));
+      } catch (e) {
+        return json(res, 500, { ok: false, message: String(e.message || e) });
+      } finally {
+        busy = false;
+      }
+    });
+  };
+
+  /* 调试：和 /api/java/run 同一套门禁（跨站、Content-Type、大小、busy），只是只收一组用例 */
+  const attachDebug = (server) => {
+    server.middlewares.use('/api/java/debug', async (req, res, next) => {
+      if (req.url.split('?')[0] !== '/') return next();
+      if (req.method !== 'POST') return json(res, 405, { ok: false, message: '只接受 POST' });
+      if (crossSiteRejected(req, res)) return;
+      if (!String(req.headers['content-type'] || '').includes('application/json')) {
+        return json(res, 415, { ok: false, message: 'Content-Type 必须是 application/json' });
+      }
+      let payload;
+      try { payload = JSON.parse(await readBody(req, MAX_CODE_BYTES)); }
+      catch (e) { return json(res, e.status || 400, { ok: false, message: String(e.message || e) }); }
+      if (typeof payload?.code !== 'string' || !payload.code.trim()) return json(res, 400, { ok: false, message: '缺少 code 字段' });
+      const jv = validateJudge(payload.judge);
+      if (!jv) return json(res, 400, { ok: false, message: '调试需要一组用例' });
+      if (jv.error) return json(res, 400, { ok: false, message: jv.error });
+      if (jv.ok.cases.length !== 1) return json(res, 400, { ok: false, message: '调试一次只能录一组用例' });
+      if (typeof payload.traceMarker !== 'string' || !/^[A-Za-z0-9_]{4,64}$/.test(payload.traceMarker)) {
+        return json(res, 400, { ok: false, message: 'traceMarker 非法' });
+      }
+      if (busy) return json(res, 429, { ok: false, phase: 'busy', message: '上一次运行还没结束，请稍候' });
+      busy = true;
+      try {
+        // 学生输出那一行的标记由这边现生成：学生 print 不出一个他事先不知道的标记
+        const dbg = { traceMarker: payload.traceMarker, outMarker: 'O' + randomBytes(12).toString('hex') };
+        return json(res, 200, await handleRun(payload.code, jv.ok, dbg));
       } catch (e) {
         return json(res, 500, { ok: false, message: String(e.message || e) });
       } finally {
